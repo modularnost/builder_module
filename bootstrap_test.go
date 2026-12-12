@@ -10,6 +10,11 @@ import (
 )
 
 func TestManifestReturnsWhilePanelAuthorizesCredentials(t *testing.T) {
+	t.Run("bootstrap", func(t *testing.T) { checkManifest(t, nil) })
+	t.Run("rotation", func(t *testing.T) { checkManifest(t, &[2]string{moduleName, "previous"}) })
+}
+
+func checkManifest(t *testing.T, previous *[2]string) {
 	finished := make(chan struct{})
 	started := make(chan struct{}, 1)
 	var calls atomic.Int32
@@ -28,7 +33,7 @@ func TestManifestReturnsWhilePanelAuthorizesCredentials(t *testing.T) {
 
 	oldURL := coreURL
 	coreURL = panel.URL
-	oldCreds := creds.Swap(nil)
+	oldCreds := creds.Swap(previous)
 	defer func() {
 		unblock()
 		for checkingCredentials.Load() {
@@ -64,6 +69,9 @@ func TestManifestReturnsWhilePanelAuthorizesCredentials(t *testing.T) {
 	}
 	for range 10 {
 		serveManifest(httptest.NewRecorder(), req)
+	}
+	if creds.Load() != previous {
+		t.Fatal("credentials changed before the panel authorized them")
 	}
 	unblock()
 	for deadline := time.Now().Add(time.Second); checkingCredentials.Load() && time.Now().Before(deadline); {

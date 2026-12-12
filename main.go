@@ -80,6 +80,19 @@ func or(v, def string) string {
 	return def
 }
 
+func validRepo(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && u.Scheme == "https" && u.Hostname() != "" &&
+		u.User == nil && !strings.ContainsAny(raw, " \t\r\n?#\\")
+}
+
+func (a App) repoLabel() string {
+	if !validRepo(a.Repo) {
+		return "Update the repository URL in apps.json"
+	}
+	return a.Repo
+}
+
 // newApp checks what a form sent. Everything here ends up on a command line,
 // in a path or in a Traefik rule, so it is held to a small alphabet.
 func newApp(v map[string]string) (App, error) {
@@ -91,8 +104,8 @@ func newApp(v map[string]string) (App, error) {
 	switch {
 	case !nameRe.MatchString(a.Name):
 		return a, errors.New("name: lowercase letters, digits and dashes, up to 41")
-	case !strings.HasPrefix(a.Repo, "https://") || strings.ContainsAny(a.Repo, " \t\r\n"):
-		return a, errors.New("repo: an https:// URL")
+	case !validRepo(a.Repo):
+		return a, errors.New("repo: a public HTTPS URL without credentials, query or fragment")
 	case !branchRe.MatchString(a.Branch):
 		return a, errors.New("branch: letters, digits, dot, dash, underscore and slash")
 	case !fileRe.MatchString(a.Dockerfile) || slices.Contains(strings.Split(a.Dockerfile, "/"), ".."):
@@ -141,14 +154,19 @@ const (
 	logRefreshInterval = 3 * time.Second
 )
 
+func (b *build) appendLog(p []byte) {
+	if len(p) > maxLog {
+		p = p[len(p)-maxLog:]
+	}
+	if excess := b.log.Len() + len(p) - maxLog; excess > 0 {
+		b.log.Next(excess)
+	}
+	b.log.Write(p)
+}
+
 func (b *build) Write(p []byte) (int, error) {
 	b.mu.Lock()
-	b.log.Write(p)
-	if b.log.Len() > 2*maxLog {
-		tail := bytes.Clone(b.log.Bytes()[b.log.Len()-maxLog:])
-		b.log.Reset()
-		b.log.Write(tail)
-	}
+	b.appendLog(p)
 	due := time.Since(b.last) >= logRefreshInterval
 	if due {
 		b.last = time.Now()
@@ -162,19 +180,17 @@ func (b *build) Write(p []byte) (int, error) {
 
 func (b *build) text() string {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	s := b.log.String()
-	if len(s) > maxLog {
-		s = s[len(s)-maxLog:]
-	}
+	b.mu.Unlock()
 	return strings.ToValidUTF8(s, "")
 }
 
 type server struct {
-	mu     sync.Mutex
-	apps   []App
-	builds map[string]*build
-	active int
+	mu      sync.Mutex
+	apps    []App
+	builds  map[string]*build
+	active  int
+	changes chan struct{}
 }
 
 const maxActiveBuilds = 2
@@ -224,7 +240,7 @@ func learn(r *http.Request) {
 	if name != moduleName || token == "" {
 		return
 	}
-	if c := creds.Load(); c != nil && c[0] == name && c[1] == token {
+	if c := creds.Load(); c != nil && c[0] == name && hmac.Equal([]byte(c[1]), []byte(token)) {
 		return
 	}
 	if !checkingCredentials.CompareAndSwap(false, true) {
@@ -245,21 +261,21 @@ func sign(token, module, user, role string, unix int64) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-// admin says whether the request came from the core for an admin: the signature
-// is checked with the token, and a five-minute window stops a replay.
+// Only discovery can replace the verified credential. Page and action
+// requests must present it along with a recent signed identity.
 func admin(r *http.Request, now time.Time) bool {
-	if r.Header.Get("X-Panel-Module") != moduleName {
+	c := creds.Load()
+	if c == nil || c[0] != moduleName || r.Header.Get("X-Panel-Module") != moduleName ||
+		!hmac.Equal([]byte(c[1]), []byte(r.Header.Get("X-Panel-Token"))) {
 		return false
 	}
-	learn(r)
-	c := creds.Load()
 	ts, err := strconv.ParseInt(r.Header.Get("X-Panel-Time"), 10, 64)
-	if c == nil || c[0] != moduleName || err != nil || now.Sub(time.Unix(ts, 0)).Abs() > 5*time.Minute {
+	if err != nil || now.Sub(time.Unix(ts, 0)).Abs() > 5*time.Minute {
 		return false
 	}
 	user, role := r.Header.Get("X-Panel-User"), r.Header.Get("X-Panel-Role")
 	want := sign(c[1], c[0], user, role, ts)
-	return role == "admin" && hmac.Equal([]byte(want), []byte(r.Header.Get("X-Panel-User-Sig")))
+	return user != "" && role == "admin" && hmac.Equal([]byte(want), []byte(r.Header.Get("X-Panel-User-Sig")))
 }
 
 // --- the core ---
@@ -312,6 +328,15 @@ func changed() {
 	}
 }
 
+// All events refresh the same page. One pending update covers every build,
+// even when the previous call to the panel is still in flight.
+func (s *server) notify() {
+	select {
+	case s.changes <- struct{}{}:
+	default:
+	}
+}
+
 // --- building ---
 
 func (s *server) start(name string) (*build, error) {
@@ -323,7 +348,7 @@ func (s *server) start(name string) (*build, error) {
 	if s.active >= maxActiveBuilds {
 		return nil, errors.New("Builder is busy. Try again when a build finishes.")
 	}
-	b := &build{Status: "running", notify: changed}
+	b := &build{Status: "running", notify: s.notify}
 	s.builds[name] = b
 	s.active++
 	return b, nil
@@ -342,15 +367,15 @@ func (s *server) finish(a App, b *build, tag string, err error) {
 	b.mu.Lock()
 	if err != nil {
 		b.Status = "failed"
-		fmt.Fprintf(&b.log, "\nfailed: %v\n", err)
+		b.appendLog(fmt.Appendf(nil, "\nfailed: %v\n", err))
 	} else {
 		b.Status = "ok"
-		fmt.Fprintf(&b.log, "\ndone: %s runs %s\n", serviceName(a.Name), tag)
+		b.appendLog(fmt.Appendf(nil, "\ndone: %s runs %s\n", serviceName(a.Name), tag))
 	}
 	b.mu.Unlock()
 	s.active--
 	s.mu.Unlock()
-	changed()
+	s.notify()
 }
 
 func run(ctx context.Context, b *build, dir string, name string, args ...string) error {
@@ -370,6 +395,10 @@ func run(ctx context.Context, b *build, dir string, name string, args ...string)
 }
 
 func (s *server) runBuild(a App, b *build) (tag string, err error) {
+	// Older apps.json files can contain credentials that would reach git and the build log.
+	if !validRepo(a.Repo) {
+		return "", errors.New("set a public HTTPS repository URL in apps.json")
+	}
 	tmp, err := os.MkdirTemp("", "build-")
 	if err != nil {
 		return "", err
@@ -449,7 +478,7 @@ func (s *server) page(selected string) []block {
 	for _, a := range apps {
 		rows = append(rows, block{
 			"name":   block{"text": a.Name, "href": block{"path": "/?app=" + url.QueryEscape(a.Name)}},
-			"repo":   a.Repo,
+			"repo":   a.repoLabel(),
 			"tag":    or(a.Tag, "–"),
 			"status": s.status(a.Name),
 		})
@@ -506,7 +535,7 @@ func (s *server) detail(a App) []block {
 	return []block{
 		{"type": "heading", "text": a.Name},
 		{"type": "facts", "items": []block{
-			{"label": "Repository", "value": a.Repo}, {"label": "Branch", "value": a.Branch},
+			{"label": "Repository", "value": a.repoLabel()}, {"label": "Branch", "value": a.Branch},
 			{"label": "Dockerfile", "value": a.Dockerfile}, {"label": "Port", "value": strconv.Itoa(a.Port)},
 			{"label": "Domain", "value": or(a.Domain, "none")}, {"label": "Service", "value": serviceName(a.Name)},
 		}},
@@ -523,13 +552,18 @@ func serveManifest(w http.ResponseWriter, r *http.Request) {
 }
 
 func main() {
-	s := &server{}
+	s := &server{changes: make(chan struct{}, 1)}
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		log.Fatal(err)
 	}
 	if err := s.load(); err != nil {
 		log.Fatal(err)
 	}
+	go func() {
+		for range s.changes {
+			changed()
+		}
+	}()
 	http.HandleFunc("GET /manifest", serveManifest)
 	http.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok") })
 
@@ -575,13 +609,14 @@ func main() {
 	}))
 
 	addr := env("ADDR", ":8080")
-	log.Printf("builder-module on %s, core %s, buildkit %s", addr, coreURL, buildkit)
+	log.Printf("builder-module on %s", addr)
 	httpServer := &http.Server{
 		Addr:              addr,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       time.Minute,
+		MaxHeaderBytes:    32 << 10,
 	}
 	log.Fatal(httpServer.ListenAndServe())
 }
