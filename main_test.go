@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -68,6 +70,11 @@ func TestNewAppKeepsToASmallAlphabet(t *testing.T) {
 		"a local repo":             {"repo", "file:///etc", "repo:"},
 		"a ssh repo":               {"repo", "ssh://host/x", "repo:"},
 		"a repo with a space":      {"repo", "https://h/x y", "repo:"},
+		"a repo without a host":    {"repo", "https:///project.git", "repo:"},
+		"a repo with credentials":  {"repo", "https://alice:secret@example.test/shop", "repo:"},
+		"a token as a username":    {"repo", "https://secret@example.test/shop", "repo:"},
+		"a repo with a query":      {"repo", "https://example.test/shop?token=secret", "repo:"},
+		"a repo with a fragment":   {"repo", "https://example.test/shop#secret", "repo:"},
 		"a branch that is a flag":  {"branch", "-x", "branch:"},
 		"a dockerfile that climbs": {"dockerfile", "a/../../x", "dockerfile:"},
 		"an absolute dockerfile":   {"dockerfile", "/etc/passwd", "dockerfile:"},
@@ -83,6 +90,23 @@ func TestNewAppKeepsToASmallAlphabet(t *testing.T) {
 		if _, err := newApp(v); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: %v, want %q", name, err, c.want)
 		}
+	}
+}
+
+func TestSavedRepositoryCredentialsStayOutOfPagesAndLogs(t *testing.T) {
+	a := App{Name: "shop", Repo: "https://secret@example.test/shop"}
+	s := &server{apps: []App{a}}
+	doc, err := json.Marshal(s.page(a.Name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(doc, []byte("secret")) {
+		t.Fatal("saved credentials appeared on the app page")
+	}
+	t.Setenv("PATH", t.TempDir())
+	b := &build{notify: func() {}}
+	if _, err := s.runBuild(a, b); err == nil || strings.Contains(err.Error(), "secret") || b.text() != "" {
+		t.Fatal("expected to reject the saved repository before logging or running git")
 	}
 }
 
@@ -107,6 +131,7 @@ func TestOnlyTheCoreCanSayWhoIsAdmin(t *testing.T) {
 	req := func(role string, at time.Time, sig string) *http.Request {
 		r := httptest.NewRequest("GET", "/", nil)
 		r.Header.Set("X-Panel-Module", moduleName)
+		r.Header.Set("X-Panel-Token", "tok")
 		ts := at.Unix()
 		r.Header.Set("X-Panel-User", "ann")
 		r.Header.Set("X-Panel-Role", role)
@@ -119,6 +144,12 @@ func TestOnlyTheCoreCanSayWhoIsAdmin(t *testing.T) {
 	}
 	wrongModule := req("admin", now, "")
 	wrongModule.Header.Set("X-Panel-Module", moduleName+"-other")
+	noToken := req("admin", now, "")
+	noToken.Header.Del("X-Panel-Token")
+	wrongToken := req("admin", now, "")
+	wrongToken.Header.Set("X-Panel-Token", "stale")
+	noUser := req("admin", now, sign("tok", moduleName, "", "admin", now.Unix()))
+	noUser.Header.Del("X-Panel-User")
 	for name, c := range map[string]struct {
 		r    *http.Request
 		want bool
@@ -129,6 +160,9 @@ func TestOnlyTheCoreCanSayWhoIsAdmin(t *testing.T) {
 		"a replay from an hour ago":   {req("admin", now.Add(-time.Hour), ""), false},
 		"a signature of another role": {req("admin", now, sign("tok", moduleName, "ann", "viewer", now.Unix())), false},
 		"a different module header":   {wrongModule, false},
+		"a missing module credential": {noToken, false},
+		"a stale module credential":   {wrongToken, false},
+		"a missing user":              {noUser, false},
 	} {
 		if got := admin(c.r, now); got != c.want {
 			t.Errorf("%s: %v, want %v", name, got, c.want)
@@ -169,6 +203,26 @@ func TestBuildLogKeepsTheTail(t *testing.T) {
 	}
 }
 
+func TestBuildLogBoundsEveryWrite(t *testing.T) {
+	b := &build{notify: func() {}}
+	big := bytes.Repeat([]byte("abcd"), maxLog)
+	if n, err := b.Write(big); n != len(big) || err != nil {
+		t.Fatalf("write: n=%d err=%v", n, err)
+	}
+	if b.log.Cap() >= len(big) {
+		t.Fatal("the build retains an oversized buffer")
+	}
+	b.Write([]byte("END"))
+	if b.log.Len() != maxLog || b.text() != string(big[len(big)-maxLog+3:])+"END" {
+		t.Fatal("unexpected log tail after a small write")
+	}
+	s := &server{active: 1}
+	s.finish(App{Name: "shop"}, b, "", errors.New("oops"))
+	if b.log.Len() != maxLog || !strings.HasSuffix(b.text(), "failed: oops\n") {
+		t.Fatal("unexpected log tail after the build finished")
+	}
+}
+
 func TestBuildCoalescesLogNotifications(t *testing.T) {
 	notifications := 0
 	b := &build{notify: func() { notifications++ }}
@@ -181,5 +235,29 @@ func TestBuildCoalescesLogNotifications(t *testing.T) {
 	b.Write([]byte("third"))
 	if notifications != 2 {
 		t.Fatalf("notifications after the interval=%d", notifications)
+	}
+}
+
+func TestSlowPanelKeepsOnlyOnePendingUpdate(t *testing.T) {
+	s := &server{builds: make(map[string]*build), changes: make(chan struct{}, 1)}
+	b, err := s.start("shop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.Write([]byte("first"))
+		b.last = time.Now().Add(-logRefreshInterval)
+		b.Write([]byte("second"))
+		s.finish(App{Name: "shop"}, b, "", errors.New("oops"))
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("build blocked on a pending panel update")
+	}
+	if len(s.changes) != 1 || !strings.Contains(b.text(), "firstsecond") {
+		t.Fatal("missed an update or a log write")
 	}
 }

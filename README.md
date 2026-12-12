@@ -8,8 +8,18 @@ service. Set an app domain to route traffic through Traefik.
 Builder is an early preview. Builds are started manually by panel
 administrators. Use repositories and Dockerfiles you trust.
 
+Builder checks the module token and the signed administrator identity for
+pages and actions. Discovery verifies a new token with the panel before
+replacing the previous one.
+
 Builder runs up to two builds at a time. If both slots are busy, retry after a
 build finishes.
+
+Use public HTTPS repository URLs without credentials, query strings or
+fragments. Builder hides older URLs that fail this check and skips those
+builds. To fix a saved URL, stop Builder, edit the app's `repo` in
+`/data/apps.json` on its data volume, and restart Builder. Rotate any
+credentials previously included in a URL as they may appear in old logs.
 
 ## Installation
 
