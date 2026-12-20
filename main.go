@@ -49,14 +49,15 @@ var (
 )
 
 const manifest = `{
-  "contract": 3,
+  "contract": 4,
   "name": "builder",
   "version": "0.1.0",
   "contributions": [{"slot": "nav", "title": "Builder", "path": "/", "role": "admin"}],
-  "permissions": ["service:read", "service:create"]
+  "permissions": {"required":["service:read", "service:create", "service:image:update"]}
 }`
 
 type App struct {
+	ServiceID  string `json:"service_id,omitempty"`
 	Name       string `json:"name"`
 	Repo       string `json:"repo"`
 	Branch     string `json:"branch"`
@@ -123,7 +124,7 @@ func serviceName(app string) string { return "app_" + app }
 // labels are what routes a domain to the service; no domain, no Traefik.
 func (a App) labels() map[string]string {
 	if a.Domain == "" {
-		return nil
+		return map[string]string{}
 	}
 	svc := serviceName(a.Name)
 	router, lb := "traefik.http.routers."+svc, "traefik.http.services."+svc
@@ -249,7 +250,12 @@ func learn(r *http.Request) {
 	// Discovery must return the manifest before the panel can authorize our callback.
 	go func() {
 		defer checkingCredentials.Store(false)
-		if _, status, err := coreCall(name, token, http.MethodGet, "/internal/services", nil); err == nil && status == http.StatusOK {
+		raw, status, err := coreCall(name, token, http.MethodGet, "/internal/self", nil)
+		var self struct {
+			ID       string
+			Contract int
+		}
+		if err == nil && status == http.StatusOK && json.Unmarshal(raw, &self) == nil && self.ID == name && self.Contract == 4 {
 			creds.Store(&[2]string{name, token})
 		}
 	}()
@@ -317,7 +323,13 @@ func core(method, p string, body any) ([]byte, error) {
 		return nil, err
 	}
 	if status/100 != 2 {
-		return nil, fmt.Errorf("core: %d %s", status, strings.TrimSpace(string(out)))
+		var result struct {
+			Error struct{ Code, Message string }
+		}
+		if json.Unmarshal(out, &result) == nil && result.Error.Code != "" {
+			return nil, fmt.Errorf("core: %d %s: %s", status, result.Error.Code, result.Error.Message)
+		}
+		return nil, fmt.Errorf("core: HTTP %d", status)
 	}
 	return out, nil
 }
@@ -356,14 +368,6 @@ func (s *server) start(name string) (*build, error) {
 
 func (s *server) finish(a App, b *build, tag string, err error) {
 	s.mu.Lock()
-	if err == nil {
-		if i := slices.IndexFunc(s.apps, func(x App) bool { return x.Name == a.Name }); i >= 0 {
-			s.apps[i].Tag = tag
-			if e := s.save(); e != nil {
-				log.Printf("saving: %v", e)
-			}
-		}
-	}
 	b.mu.Lock()
 	if err != nil {
 		b.Status = "failed"
@@ -442,27 +446,86 @@ func (s *server) runBuild(a App, b *build) (tag string, err error) {
 	return tag, s.deploy(a, tag, b)
 }
 
-// deploy creates the service the first time and moves it to the new tag after.
+type service struct {
+	ID, Name, Image string
+	Labels          map[string]string
+}
+
+// Only pre-Contract 4 deployments need a name lookup. A saved ID is never replaced.
+func existingService(a App) (string, error) {
+	id := a.ServiceID
+	name := serviceName(a.Name)
+	if id == "" {
+		body, err := core(http.MethodGet, "/internal/services", nil)
+		if err != nil {
+			return "", err
+		}
+		var page struct{ Items []service }
+		if err := json.Unmarshal(body, &page); err != nil {
+			return "", err
+		}
+		for _, item := range page.Items {
+			if item.Name == name {
+				id = item.ID
+				break
+			}
+		}
+		if id == "" {
+			return "", fmt.Errorf("previously deployed service %s is missing", name)
+		}
+	}
+	body, err := core(http.MethodGet, "/internal/services/"+url.PathEscape(id), nil)
+	if err != nil {
+		return "", err
+	}
+	var current service
+	if err := json.Unmarshal(body, &current); err != nil {
+		return "", err
+	}
+	image, _, _ := strings.Cut(current.Image, "@")
+	if current.ID != id || current.Name != name || current.Labels["panel.owner"] != moduleName || image != pullFrom+"/"+a.Name+":"+a.Tag {
+		return "", fmt.Errorf("cannot verify service %s for app %s", id, a.Name)
+	}
+	return id, nil
+}
+
 func (s *server) deploy(a App, tag string, b *build) error {
-	svc := serviceName(a.Name)
-	out, err := core(http.MethodGet, "/internal/services", nil)
+	name := serviceName(a.Name)
+	var body []byte
+	var err error
+	if a.ServiceID == "" && a.Tag == "" {
+		fmt.Fprintf(b, "creating %s\n", name)
+		body, err = core(http.MethodPost, "/internal/services", map[string]any{
+			"name": name, "image": pullFrom + "/" + a.Name + ":" + tag, "replicas": 1, "labels": a.labels(),
+		})
+	} else {
+		a.ServiceID, err = existingService(a)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(b, "moving %s to %s\n", name, tag)
+		body, err = core(http.MethodPut, "/internal/services/"+url.PathEscape(a.ServiceID)+"/image", map[string]string{"tag": tag})
+	}
 	if err != nil {
 		return err
 	}
-	var all []struct{ Name string }
-	if err := json.Unmarshal(out, &all); err != nil {
-		return err
+	var result struct{ ID, Name string }
+	if json.Unmarshal(body, &result) != nil || result.ID == "" ||
+		(a.ServiceID != "" && result.ID != a.ServiceID) ||
+		(a.ServiceID == "" && result.Name != name) {
+		return errors.New("core returned an unexpected service identity")
 	}
-	if slices.ContainsFunc(all, func(x struct{ Name string }) bool { return x.Name == svc }) {
-		fmt.Fprintf(b, "moving %s to %s\n", svc, tag)
-		_, err = core(http.MethodPost, "/internal/services/"+url.PathEscape(svc)+"/image", map[string]string{"tag": tag})
-		return err
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	i := slices.IndexFunc(s.apps, func(x App) bool { return x.Name == a.Name })
+	if i < 0 {
+		return errors.New("app disappeared during deployment")
 	}
-	fmt.Fprintf(b, "creating %s\n", svc)
-	_, err = core(http.MethodPost, "/internal/services", map[string]any{
-		"name": svc, "image": pullFrom + "/" + a.Name + ":" + tag, "labels": a.labels(), "replicas": 1,
-	})
-	return err
+	s.apps[i].ServiceID, s.apps[i].Tag = result.ID, tag
+	if err := s.save(); err != nil {
+		return fmt.Errorf("deployed %s but could not save service ID and tag: %w", result.ID, err)
+	}
+	return nil
 }
 
 // --- pages and actions ---
@@ -500,7 +563,7 @@ func (s *server) page(selected string) []block {
 			{"name": "repo", "label": "Repository (https://…)"},
 			{"name": "branch", "label": "Branch", "value": "main"},
 			{"name": "dockerfile", "label": "Dockerfile", "value": "Dockerfile"},
-			{"name": "port", "label": "Container port", "value": "8080"},
+			{"name": "port", "label": "Container port", "type": "number", "value": 8080},
 			{"name": "domain", "label": "Domain (empty: no Traefik)"},
 		}},
 	)
@@ -573,7 +636,7 @@ func main() {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"ui": 1, "blocks": s.page(r.URL.Query().Get("app"))})
+		json.NewEncoder(w).Encode(map[string]any{"ui": 2, "blocks": s.page(r.URL.Query().Get("app"))})
 	})
 
 	http.HandleFunc("POST /action/create-app", s.action(func(v map[string]string) (string, error) {
@@ -584,10 +647,11 @@ func main() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if slices.ContainsFunc(s.apps, func(x App) bool { return x.Name == a.Name }) {
-			return "", errors.New("there is an app " + a.Name + " already")
+			return "", errors.New("name: there is an app " + a.Name + " already")
 		}
 		s.apps = append(s.apps, a)
 		if err := s.save(); err != nil {
+			s.apps = s.apps[:len(s.apps)-1]
 			return "", err
 		}
 		return "added " + a.Name, nil
@@ -621,25 +685,53 @@ func main() {
 	log.Fatal(httpServer.ListenAndServe())
 }
 
-// action reads the JSON object of strings the panel sends and answers with the
-// {"message"} it shows, or the error as text.
+func actionError(w http.ResponseWriter, message string) {
+	fields := map[string]string{}
+	if key, detail, ok := strings.Cut(message, ": "); ok {
+		fields[key] = detail
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusUnprocessableEntity)
+	json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"message": message, "fields": fields}})
+}
+
 func (s *server) action(f func(map[string]string) (string, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !admin(r, time.Now()) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		var v map[string]string
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&v); err != nil {
-			http.Error(w, "send a JSON object of strings", http.StatusBadRequest)
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+		dec.UseNumber()
+		var input map[string]any
+		if dec.Decode(&input) != nil || input == nil || dec.Decode(new(any)) != io.EOF {
+			actionError(w, "Expected a JSON object")
 			return
+		}
+		v := map[string]string{}
+		for key, value := range input {
+			if key == "port" {
+				n, ok := value.(json.Number)
+				if !ok {
+					actionError(w, "port: expected a number")
+					return
+				}
+				v[key] = n.String()
+			} else {
+				str, ok := value.(string)
+				if !ok {
+					actionError(w, "Expected a string field")
+					return
+				}
+				v[key] = str
+			}
 		}
 		msg, err := f(v)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			actionError(w, err.Error())
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{"message": msg})
+		json.NewEncoder(w).Encode(map[string]any{"message": msg, "refresh": true})
 	}
 }

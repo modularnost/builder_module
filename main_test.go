@@ -112,7 +112,7 @@ func TestSavedRepositoryCredentialsStayOutOfPagesAndLogs(t *testing.T) {
 
 func TestLabelsRouteOnlyWithADomain(t *testing.T) {
 	a := App{Name: "shop", Port: 3000}
-	if a.labels() != nil {
+	if len(a.labels()) != 0 {
 		t.Error("no domain, but labels")
 	}
 	a.Domain = "shop.example.com"
@@ -259,5 +259,135 @@ func TestSlowPanelKeepsOnlyOnePendingUpdate(t *testing.T) {
 	}
 	if len(s.changes) != 1 || !strings.Contains(b.text(), "firstsecond") {
 		t.Fatal("missed an update or a log write")
+	}
+}
+
+func TestDeployIdentity(t *testing.T) {
+	const host = "registry.test:5443"
+	for _, tc := range []struct {
+		name, id, tag, owner, image, returnedID string
+		status                                  int
+		calls                                   string
+	}{
+		{"create", "", "", "", "", "created", 201, "create"},
+		{"restart", "original", "old", "builder", host + "/shop:old", "original", 200, "get put"},
+		{"legacy", "", "old", "builder", host + "/shop:old@sha256:abc", "original", 200, "list get put"},
+		{"foreign", "", "old", "other", host + "/shop:old", "original", 0, "list get"},
+		{"different repository", "", "old", "builder", host + "/other:old", "original", 0, "list get"},
+		{"missing legacy", "", "old", "", "", "", 0, "list"},
+		{"missing", "original", "old", "", "", "", 404, "get"},
+		{"replaced", "original", "old", "builder", host + "/shop:old", "replacement", 0, "get"},
+		{"denied", "", "old", "builder", host + "/shop:old", "original", 403, "list get put"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldURL, oldDir, oldPull, oldName := coreURL, dataDir, pullFrom, moduleName
+			oldCreds := creds.Swap(&[2]string{"builder", "token"})
+			defer func() {
+				coreURL, dataDir, pullFrom, moduleName = oldURL, oldDir, oldPull, oldName
+				creds.Store(oldCreds)
+			}()
+			dataDir, pullFrom, moduleName = t.TempDir(), host, "builder"
+			a := App{Name: "shop", ServiceID: tc.id, Tag: tc.tag, Repo: "https://example.test/shop", Port: 9000, Branch: "main", Dockerfile: "Dockerfile", Domain: "shop.test"}
+			s := &server{apps: []App{a}}
+			if err := s.save(); err != nil {
+				t.Fatal(err)
+			}
+			var calls []string
+			panel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "GET /internal/services":
+					calls = append(calls, "list")
+					items := []service{}
+					if tc.returnedID != "" {
+						items = append(items, service{ID: "original", Name: "app_shop"})
+					}
+					json.NewEncoder(w).Encode(map[string]any{"items": items})
+				case "GET /internal/services/original":
+					calls = append(calls, "get")
+					if tc.status == 404 {
+						w.WriteHeader(404)
+						return
+					}
+					json.NewEncoder(w).Encode(service{ID: tc.returnedID, Name: "app_shop", Image: tc.image, Labels: map[string]string{"panel.owner": tc.owner}})
+				case "POST /internal/services":
+					calls = append(calls, "create")
+					var body struct{ Name, Image string }
+					if json.NewDecoder(r.Body).Decode(&body) != nil || body.Name != "app_shop" || body.Image != host+"/shop:new" {
+						t.Error(body)
+					}
+					w.WriteHeader(201)
+					json.NewEncoder(w).Encode(map[string]string{"name": "app_shop", "id": "created"})
+				case "PUT /internal/services/original/image":
+					calls = append(calls, "put")
+					var body struct{ Tag string }
+					if json.NewDecoder(r.Body).Decode(&body) != nil || body.Tag != "new" {
+						t.Error(body)
+					}
+					if tc.status == 403 {
+						w.WriteHeader(403)
+						w.Write([]byte(`{"error":{"code":"permission_denied","message":"Missing permission"}}`))
+						return
+					}
+					json.NewEncoder(w).Encode(map[string]string{"id": "original", "service": "app_shop"})
+				default:
+					t.Errorf("unexpected %s %s", r.Method, r.URL)
+					w.WriteHeader(500)
+				}
+			}))
+			coreURL = panel.URL
+			err := s.deploy(a, "new", &build{notify: func() {}})
+			panel.Close()
+			if got := strings.Join(calls, " "); got != tc.calls {
+				t.Fatalf("calls %q, want %q", got, tc.calls)
+			}
+			if tc.status/100 == 2 {
+				if err != nil {
+					t.Fatal(err)
+				}
+				a.ServiceID, a.Tag = tc.returnedID, "new"
+			} else if err == nil || tc.status == 403 && !strings.Contains(err.Error(), "permission_denied: Missing permission") {
+				t.Fatalf("unexpected error %v", err)
+			}
+			restarted := &server{}
+			if err := restarted.load(); err != nil {
+				t.Fatal(err)
+			}
+			if got, ok := restarted.app("shop"); !ok || got != a {
+				t.Fatalf("saved %+v, want %+v", got, a)
+			}
+		})
+	}
+}
+
+func TestUI2Action(t *testing.T) {
+	previous := creds.Swap(&[2]string{moduleName, "tok"})
+	defer creds.Store(previous)
+	s := &server{}
+	handler := s.action(func(v map[string]string) (string, error) {
+		_, err := newApp(v)
+		return "added", err
+	})
+	for _, test := range []struct {
+		port   string
+		status int
+		want   string
+	}{
+		{"8080", 200, `"refresh":true`},
+		{"0", 422, `"fields":{"port":`},
+		{`"8080"`, 422, `"fields":{"port":`},
+	} {
+		r := httptest.NewRequest("POST", "/action/create-app", strings.NewReader(`{"name":"shop","repo":"https://example.test/shop","port":`+test.port+`}`))
+		ts := time.Now().Unix()
+		r.Header.Set("X-Panel-Module", moduleName)
+		r.Header.Set("X-Panel-Token", "tok")
+		r.Header.Set("X-Panel-User", "ann")
+		r.Header.Set("X-Panel-Role", "admin")
+		r.Header.Set("X-Panel-Time", strconv.FormatInt(ts, 10))
+		r.Header.Set("X-Panel-User-Sig", sign("tok", moduleName, "ann", "admin", ts))
+		w := httptest.NewRecorder()
+		handler(w, r)
+		if w.Code != test.status || !strings.Contains(w.Body.String(), test.want) {
+			t.Fatalf("port %s: %d %s", test.port, w.Code, w.Body.String())
+		}
 	}
 }

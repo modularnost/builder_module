@@ -113,7 +113,10 @@ eligible node. For a private CA, install it at
 In the panel, save the username `builder-pull` and the original token for the
 exact `REGISTRY_PULL` value. Verify that an anonymous request to `/v2/`
 returns `401` and that `docker login <host[:port]>` accepts the token.
-Open **Builder** in the panel to add and deploy an app.
+The stack sets `panel.module=builder` and keeps `panel.module.pull-registry`
+equal to `REGISTRY_PULL`. In **Modules / Installed**, approve `service:read`,
+`service:create` and `service:image:update` for Builder. Open **Builder** as
+an administrator to add and deploy an app.
 
 ### Swarm pull proxy overlay
 
@@ -173,6 +176,17 @@ fixture `panelnet` listener, push to an authenticated fixture registry, retry,
 and removal.
 
 ## Upgrade
+
+Upgrade Builder and the panel together to Contract 4. Wait for active builds
+to finish. Back up `/data/apps.json` and reuse the same data volume, registry
+configuration and credentials. Build logs remain in memory until restart.
+
+New deployments save the Docker service ID and tag together. For an older app
+with a saved tag, the next deployment looks up `app_<name>` and verifies the
+service ID, name, `panel.owner=builder` and the saved image repository and tag.
+A successful update records `service_id`. Later deployments use that ID only.
+If the service is missing or differs, inspect the service and restore the
+expected deployment before retrying. Builder never adopts a replacement by name.
 
 Use the stack, daemon script, and Builder image from the same revision. If
 upgrading from a release that ran Builder as root, migrate the existing data
