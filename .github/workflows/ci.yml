@@ -79,6 +79,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          no-cache-filters: runtime
       - name: Scan both image platforms
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
