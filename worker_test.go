@@ -85,8 +85,17 @@ func TestBuildKitWorkerSpec(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(dockerfile), spec.Image) || !strings.Contains(string(dockerfile), "deployment/buildkit-worker.json") {
-		t.Fatal("Dockerfile must pin the same BuildKit image digest and package deployment/buildkit-worker.json")
+	version, _, _ := strings.Cut(strings.TrimPrefix(spec.Image, "moby/buildkit:"), "@")
+	recipe := strings.ReplaceAll(string(dockerfile), "\r\n", "\n")
+	if !strings.Contains(recipe, "ARG BUILDKIT_VERSION="+version+"\n") || !strings.Contains(recipe, "deployment/buildkit-worker.json") {
+		t.Fatal("Dockerfile must build the matching client and package deployment/buildkit-worker.json")
+	}
+	worker, err := os.ReadFile("scripts/buildkitd.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(worker), spec.Image) {
+		t.Fatal("manual and managed workers must pin the same BuildKit image digest")
 	}
 
 	if spec.Replicas != 1 || spec.UpdateOrder != "stop-first" || !spec.Placement.PinToStorageNode {

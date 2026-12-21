@@ -1,14 +1,23 @@
-FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine@sha256:d8fb4fff81351d1107e8cf6e1e542e556dcb78bb55e70631c65813e4a4e685dd AS build
+FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine@sha256:d8fb4fff81351d1107e8cf6e1e542e556dcb78bb55e70631c65813e4a4e685dd AS go
 ARG TARGETOS
 ARG TARGETARCH
 WORKDIR /src
+
+FROM go AS build
 COPY go.mod .
 COPY main.go .
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -ldflags="-s -w" -o /module .
 
-FROM moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c AS buildkit
+FROM go AS buildkit
+# Keep the worker's client version while rebuilding with patched Go and x/net.
+ARG BUILDKIT_VERSION=v0.35.1
+RUN go mod init builder-buildctl \
+    && go mod edit -require=github.com/moby/buildkit@$BUILDKIT_VERSION -require=golang.org/x/net@v0.64.0 \
+    && CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -mod=mod \
+        -ldflags="-s -w -X github.com/moby/buildkit/version.Version=$BUILDKIT_VERSION" \
+        -o /usr/bin/buildctl github.com/moby/buildkit/cmd/buildctl
 
-FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS runtime
 RUN apk upgrade --no-cache \
     && apk add --no-cache git ca-certificates \
     && addgroup -S -g 10001 builder \
