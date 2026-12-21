@@ -24,7 +24,7 @@ credentials previously included in a URL as they may appear in old logs.
 ## Installation
 
 You need a Linux Docker Swarm manager and a panel that supports module contract
-3, the `code` block, `service:read` and `service:create`, and
+4, UI 2, `service:read`, `service:image:update` and `service:create`, and
 [`panel.module.pull-registry`](https://github.com/modularnost/panel/blob/main/docs/modules.md#asking-the-core-to-act).
 Enable encrypted registry credentials in the panel.
 

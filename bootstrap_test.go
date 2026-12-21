@@ -25,7 +25,10 @@ func checkManifest(t *testing.T, previous *[2]string) {
 		default:
 		}
 		<-finished
-		w.WriteHeader(http.StatusOK)
+		if r.URL.Path != "/internal/self" {
+			t.Errorf("verification path: %s", r.URL.Path)
+		}
+		w.Write([]byte(`{"id":"builder","contract":4}`))
 	}))
 	defer panel.Close()
 	unblock := sync.OnceFunc(func() { close(finished) })

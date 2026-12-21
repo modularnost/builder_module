@@ -20,9 +20,7 @@ services:
       placement:
         constraints: [node.role == manager]
       labels:
-        panel.module: "true"
-        panel.module.name: builder
-        panel.module.version: "0.1.0"
+        panel.module: builder
         panel.module.pull-registry: "${REGISTRY_PULL}"
 
   registry:
