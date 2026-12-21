@@ -51,7 +51,7 @@ var (
 const manifest = `{
   "contract": 4,
   "name": "builder",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "contributions": [{"slot": "nav", "title": "Builder", "path": "/", "role": "admin"}],
   "permissions": {"required":["service:read", "service:create", "service:image:update"]}
 }`
